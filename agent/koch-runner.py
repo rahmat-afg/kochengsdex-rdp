@@ -31,7 +31,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.22.0"
+AGENT_VERSION = "1.22.1"
 # FFmpeg global sesi RDP (build Windows Gyan Doshi essentials, terpin
 # versi + SHA256). Instalasi utama dilakukan setup.ps1 ke direktori
 # mesin ini sebelum runner distart; konstanta di sini adalah jalur
@@ -3612,8 +3612,13 @@ class KochRunner:
                                 raise
                             continue
                         raise
+        # Complete panel sekarang hanya merakit+memverifikasi arsip lalu
+        # memfinalisasi ke cloud di latar belakang panel, jadi responsnya
+        # cepat. Timeout tetap longgar untuk arsip terbesar (perakitan
+        # lokal), tetapi tidak lagi menunggu unggahan cloud bermenit-menit
+        # di dalam satu request yang tampak menggantung di 100%.
         result = self.panel.call(
-            "POST", "/api/agent3/deps/upload/complete", {"upload_id": upload_id}, timeout=900
+            "POST", "/api/agent3/deps/upload/complete", {"upload_id": upload_id}, timeout=300
         )
         try:
             state_path.unlink(missing_ok=True)
@@ -3689,7 +3694,9 @@ class KochRunner:
                     temp_zip,
                     timeout=900,
                 )
-            if result.get("ok"):
+            if result.get("ok") and result.get("queued"):
+                self.emit(f"Cache dependency {runtime} diterima panel; finalisasi ke cloud berjalan di latar belakang.")
+            elif result.get("ok"):
                 self.emit(f"Cache dependency {runtime} disimpan ke cloud untuk sesi berikutnya.")
             else:
                 self.emit(f"Cache dependency tidak tersimpan: {result.get('error') or 'ditolak panel'}", "stderr")
@@ -4395,6 +4402,12 @@ class KochRunner:
         self.emit(f"Bot process exited with code {code}{signal_note}.")
 
     def stop_bot(self) -> None:
+        # Stop eksplisit (perintah user / stop-check) adalah keputusan akhir
+        # untuk sesi ini: auto-start TIDAK boleh menyalakan bot kembali
+        # setelahnya. Tanpa ini, loop utama meluncurkan auto-start lagi
+        # begitu start yang terinterupsi selesai — status yang semula
+        # STOPPED berubah kembali menjadi preparing/starting sendiri.
+        self._auto_start_done = True
         self._active_session = None
         with self._bot_lock:
             proc = self._bot_proc
@@ -4911,6 +4924,14 @@ class KochRunner:
             self._session_delete_in_progress = False
 
     def run_command(self, command: dict, config: dict) -> None:
+        if str(command.get("type") or "") == "start":
+            # Start eksplisit pengguna adalah niat baru: siklus auto-start
+            # di-reset agar kegagalan start ini boleh dicoba ulang oleh
+            # auto-start sesuai konfigurasi (tetapi Stop setelahnya tetap
+            # menekan auto-start lewat stop_bot).
+            self._auto_start_done = False
+            self._auto_start_attempts = 0
+            self._auto_start_next_at = 0.0
         self._preferred_node_major = coerce_node_major(config.get("node_version"))
         _py = str(config.get("python_version") or "")
         self._preferred_python_version = _py if _py in PYTHON_VERSION_CHOICES else None
