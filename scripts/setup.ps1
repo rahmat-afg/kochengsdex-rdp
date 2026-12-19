@@ -162,7 +162,7 @@ function Get-PersistentSources {
 }
 
 function Get-PersistentFilesResilient {
-  param([string]$Path, [string[]]$ExtraSkipDirs = @())
+  param([string]$Path, [string[]]$ExtraSkipDirs = @(), [switch]$RequireBot)
   # Walk filesystem dengan .NET: setiap direktori dibaca dalam try/catch
   # tersendiri sehingga file/direktori yang hilang di tengah jalan (npm
   # sedang menulis node_modules, bot menulis sesi) hanya dilewati siklus
@@ -179,15 +179,16 @@ function Get-PersistentFilesResilient {
   while ($stack.Count -gt 0) {
     $dir = $stack.Pop()
     $files = @()
-    try { $files = [System.IO.Directory]::GetFiles($dir) } catch { $files = @() }
+    $strictFolder = $RequireBot -and ($dir -eq $Path -or $dir -match '[\\/]bot-(project|state)([\\/]|$)')
+    try { $files = [System.IO.Directory]::GetFiles($dir) } catch { if ($strictFolder) { throw }; $files = @() }
     foreach ($entry in $files) {
-      try { $results.Add([System.IO.FileInfo]::new($entry)) } catch { }
+      try { $results.Add([System.IO.FileInfo]::new($entry)) } catch { if ($strictFolder) { throw } }
     }
     $subdirs = @()
-    try { $subdirs = [System.IO.Directory]::GetDirectories($dir) } catch { $subdirs = @() }
+    try { $subdirs = [System.IO.Directory]::GetDirectories($dir) } catch { if ($strictFolder) { throw }; $subdirs = @() }
     foreach ($sub in $subdirs) {
       $name = [System.IO.Path]::GetFileName($sub)
-      if ($name -in @("node_modules", ".venv")) { continue }
+      if ($name -in @("node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git")) { continue }
       # Folder staging restore dependency (.venv.restore-*/.node_modules.old-*
       # dst.) sedang dibuat/dipindah/dihapus runner: jangan dibaca snapshot
       # maupun fingerprint — file di dalamnya tidak stabil dan bukan
@@ -233,10 +234,10 @@ function Get-PersistentFingerprint {
           if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
           $count++
           if ($file.LastWriteTimeUtc.Ticks -gt $latestTicks) { $latestTicks = $file.LastWriteTimeUtc.Ticks }
-          if ($count -ge 20000) { break }
+          if ($count -gt 50000) { break }
         } catch { continue }
       }
-      if ($count -ge 20000) { break }
+      if ($count -gt 50000) { break }
     }
     $fingerprint = "$count|$latestTicks"
     $script:PersistentFingerprintGood = $fingerprint
@@ -279,8 +280,12 @@ function Receive-PersistentArchive {
   param([string]$Destination)
   $uri = $PersistentPanelUrl + "/api/agent3/persistent/archive"
   try {
-    Invoke-WebRequest -Uri $uri -Headers (Get-PersistentApiHeaders) -OutFile $Destination `
-      -TimeoutSec 600 -UseBasicParsing -ErrorAction Stop | Out-Null
+    $response = Invoke-WebRequest -Uri $uri -Headers (Get-PersistentApiHeaders) -OutFile $Destination `
+      -TimeoutSec 600 -UseBasicParsing -PassThru -ErrorAction Stop
+    $expected = [string]($response.Headers['X-Archive-SHA256'] | Select-Object -First 1)
+    if ($expected -and (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ine $expected) {
+      throw 'Checksum arsip sesi hasil unduh tidak cocok.'
+    }
     return $true
   } catch {
     $code = Get-HttpStatusCode $_
@@ -414,7 +419,7 @@ function Sync-PersistentData {
     foreach ($source in (Get-PersistentSources)) {
       if (-not (Test-Path -LiteralPath $source.Path)) { continue }
       $anySourceExists = $true
-      foreach ($file in (Get-PersistentFilesResilient -Path $source.Path)) {
+      foreach ($file in (Get-PersistentFilesResilient -Path $source.Path -RequireBot:($source.Name -eq 'kochengsdex-data'))) {
         try {
           if ($null -eq $file) { continue }
           if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
@@ -425,18 +430,26 @@ function Sync-PersistentData {
           # JSON/TXT/log baru, dan file lain di project harus ikut arsip sesi
           # yang sama dengan database — bukan hanya yang cocok pola nama.
           # Tier penting tetap didahulukan saat batas ukuran tercapai.
-          if ($botOnly -and -not ($source.Name -eq "kochengsdex-data" -and $relative -like "bot-project\*")) { continue }
+          if ($botOnly -and -not ($source.Name -eq "kochengsdex-data" -and ($relative -like "bot-project\*" -or $relative -like "bot-state\*"))) { continue }
           # Saat instalasi berjalan, npm-cache sedang ditulis npm: salin di
           # tengah jalan berisiko mengambil file setengah tertulis dan
           # menghabiskan IO untuk zip besar. Cache ikut snapshot setelah
           # instalasi selesai / sesi berakhir (runner sudah berhenti).
           if ($depsActive -and $source.Name -eq "kochengsdex-data" -and ($relative -like "npm-cache\*" -or $relative -like "browser-cache\*" -or $relative -like "pip-cache\*")) { continue }
+          $isBotFile = ($source.Name -eq 'kochengsdex-data' -and ($relative -like 'bot-project\*' -or $relative -like 'bot-state\*'))
+          if ($isBotFile -and $relative -match '\.tmp-(upload|extract|stage|delta|editor)$') { continue }
           $candidates.Add([PSCustomObject]@{
             FullName = $file.FullName; Length = [long]$file.Length
             Source = $source.Name; Relative = $relative
-            Important = (Test-PersistentImportant $source.Name $relative)
+            Important = ($isBotFile -or (Test-PersistentImportant $source.Name $relative))
+            Bot = $isBotFile
           })
-        } catch { continue }
+        } catch {
+          if ($source.Name -eq 'kochengsdex-data' -and $file.FullName -match '[\\/]bot-(project|state)[\\/]') {
+            throw 'Metadata file project tidak terbaca; upload ditunda.'
+          }
+          continue
+        }
       }
     }
     # Direktori sesi universal: folder apa pun yang berisi creds.json
@@ -501,13 +514,16 @@ function Sync-PersistentData {
       # penting (session/db) PALING DEPAN, jadi cap berhenti pada file
       # biasa; file penting tidak pernah dikorbankan oleh cap jumlah ini
       # selama jumlah gabungan belum mencapai batas panel.
-      if ($selected.Count -ge 4900 -and -not $candidate.Important) {
+      if ($selected.Count -ge 45000 -and -not $candidate.Important) {
         $skippedCapOther++
         $skippedCapOtherBytes += $candidate.Length
         continue
       }
       $selected += $candidate
       $total += $candidate.Length
+    }
+    if ($skippedCapImportant.Count -or $skippedBigImportant.Count) {
+      throw 'Snapshot tidak lengkap: batas ukuran tidak cukup untuk seluruh project/database.'
     }
     if ($selected.Count -eq 0) {
       Write-Host "    WARNING: persistent snapshot dilewati - tidak ada file terpilih; arsip panel sebelumnya dibiarkan utuh." -ForegroundColor Yellow
@@ -529,43 +545,38 @@ function Sync-PersistentData {
     # pasangan tidak cocok yang dibuang SQLite saat restore — transaksi
     # terakhir hilang walau snapshot tampak berhasil. Sidecar -wal/-shm
     # untuk database yang berhasil disnapshot TIDAK ikut disalin (isinya
-    # sudah terlipat ke snapshot). Kegagalan snapshot per-DB jatuh ke
-    # checkpoint+copy lama untuk file itu saja.
+    # sudah terlipat ke snapshot). Kegagalan membatalkan snapshot ini.
     $dbSnapshotted = @{}
-    $dbCandidates = @($selected | Where-Object { $_.FullName -match '(?i)\.(db|sqlite|sqlite3)$' })
+    $dbCandidates = @($selected | Where-Object { $_.Bot -or $_.FullName -match '(?i)\.(db|db3|sqlite|sqlite3)(-wal|-shm|-journal)?$' })
     if ($dbCandidates.Count -gt 0) {
-      $snapScript = "import sqlite3,sys; src=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'?mode=ro',uri=True); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()"
+      $snapScript = "import runpy,sys; runpy.run_path(sys.argv[1])['_stage_databases'](*sys.argv[2:])"
       $snapPython = $null; $snapPythonArgs = @()
       $snapCmd = Get-Command python -ErrorAction SilentlyContinue
       if ($snapCmd) { $snapPython = $snapCmd.Source } else {
         $snapPy = Get-Command py -ErrorAction SilentlyContinue
         if ($snapPy) { $snapPython = $snapPy.Source; $snapPythonArgs = @("-3") }
       }
-      foreach ($item in $dbCandidates) {
-        $destination = Join-Path (Join-Path $stagingRoot $item.Source) $item.Relative
-        $folder = Split-Path -Parent $destination
-        try {
-          if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
-          if (-not $snapPython) { throw "python tidak ditemukan untuk SQLite backup API" }
-          & $snapPython @snapPythonArgs -c $snapScript $item.FullName $destination 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $destination)) { throw "sqlite backup API exit $LASTEXITCODE" }
-          $dbSnapshotted[$item.FullName.ToLowerInvariant()] = $destination
-          Write-Host "    snapshot SQLite (backup API): $($item.Source)/$($item.Relative)"
-        } catch {
-          Write-Host "    WARNING: snapshot SQLite via backup API gagal untuk $($item.Source)/$($item.Relative); memakai checkpoint+copy: $($_.Exception.Message)" -ForegroundColor Yellow
-          if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue }
-        }
+      $spec = Join-Path $stagingParent 'snapshot-input.json'
+      $report = Join-Path $stagingParent 'snapshot-result.json'
+      try {
+        if (-not $snapPython) { throw 'SQLite Online Backup memerlukan Python.' }
+        $helper = Join-Path $PSScriptRoot '..\agent\koch-runner.py'
+        ConvertTo-Json -InputObject $dbCandidates -Compress | Set-Content -LiteralPath $spec -Encoding UTF8
+        & $snapPython @snapPythonArgs -I -c $snapScript $helper $spec $stagingRoot $report 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $report)) { throw 'Snapshot SQLite atau integrity_check gagal.' }
+        $indices = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+        foreach ($index in $indices) { $dbSnapshotted[$dbCandidates[$index].FullName.ToLowerInvariant()] = $true }
+      } catch {
+        Remove-Item -LiteralPath $stagingParent -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+      } finally {
+        Remove-Item -LiteralPath $spec,$report -Force -ErrorAction SilentlyContinue
       }
-      if ($dbSnapshotted.Count -lt $dbCandidates.Count) { Checkpoint-SqliteDbs -Candidates $selected }
     }
     $copyFailures = New-Object System.Collections.Generic.List[string]
     foreach ($item in $selected) {
       $destination = Join-Path (Join-Path $stagingRoot $item.Source) $item.Relative
       if ($dbSnapshotted.ContainsKey($item.FullName.ToLowerInvariant())) { continue }
-      if ($item.FullName -match '(?i)\.(db|sqlite|sqlite3)-(wal|shm|journal)$') {
-        $mainPath = $item.FullName -replace '(?i)-(wal|shm|journal)$', ''
-        if ($dbSnapshotted.ContainsKey($mainPath.ToLowerInvariant())) { continue }
-      }
       $folder = Split-Path -Parent $destination
       # Copy per-file dengan retry singkat: file session/DB yang sedang
       # ditulis bot sesaat terkunci — itu tidak boleh membatalkan SELURUH
@@ -581,13 +592,14 @@ function Sync-PersistentData {
         try {
           if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
           Copy-Item -LiteralPath $item.FullName -Destination $destination -Force -ErrorAction Stop
+          if ($item.Bot -and (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash -ne (Get-FileHash -LiteralPath $destination -Algorithm SHA256 -ErrorAction Stop).Hash) { throw 'File berubah saat disalin.' }
           $copied = $true
         } catch {
           $lastCopyError = $_.Exception.Message
           if ($copyAttempt -lt $maxCopyAttempts) { Start-Sleep -Milliseconds 300 }
         }
       }
-      if (-not $copied -and $isSessionFile) {
+      if (-not $copied -and $isSessionFile -and -not $item.Bot) {
         # File session Baileys sering terkunci sesaat saat bot menulis kunci.
         # Baca dengan FileShare.ReadWrite agar salinan tetap bisa diambil
         # tanpa menunggu bot berhenti; panel melindungi creds.json dari
@@ -610,6 +622,10 @@ function Sync-PersistentData {
           $lastCopyError = $_.Exception.Message
         }
       }
+      if (-not $copied -and $item.Bot) {
+        Remove-Item -LiteralPath $stagingParent -Recurse -Force -ErrorAction SilentlyContinue
+        throw 'Ada file bot terkunci atau berubah; snapshot sebelumnya tetap dipertahankan.'
+      }
       if (-not $copied) {
         $copyFailures.Add("$($item.Source)/$($item.Relative): $lastCopyError")
       }
@@ -631,11 +647,12 @@ function Sync-PersistentData {
     # session. Pangkas file terbesar berprioritas rendah (bukan session/
     # database/creds/kunci) sampai total staging di bawah batas.
     try {
-      $stagedFiles = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -File -ErrorAction Stop)
+      $stagedFiles = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -File -Force -ErrorAction Stop)
       $stagedTotal = [long](($stagedFiles | Measure-Object -Property Length -Sum).Sum)
       while ($stagedTotal -gt $PersistentMaxBytes) {
         $victim = $stagedFiles |
           Where-Object {
+            if ($_.FullName -like '*\kochengsdex-data\bot-project\*' -or $_.FullName -like '*\kochengsdex-data\bot-state\*') { return $false }
             $relLower = $_.FullName.ToLowerInvariant()
             -not ($relLower -match '\\(session|sessions|auth|auth_info[^\\]*|credentials|creds|\.wwebjs_auth[^\\]*)(\\|$)' -or $relLower -match 'creds\.json$' -or $relLower -match '(app-state-sync-key|pre-key|sender-key|session-key)' -or $relLower -match '\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?$')
           } |
@@ -1220,9 +1237,9 @@ function Restore-PersistentData {
   # Toggle profil mati: HANYA state runtime bot-project (database/session)
   # yang direstore — data bot tidak boleh hilang hanya karena toggle profil
   # tidak aktif. $botOnly dipakai blok restore di bawah.
-  $botOnly = -not $PersistentEnabled
+  $botOnly = (-not $PersistentEnabled) -or (-not $PersistentRestoreEnabled)
   $script:PersistentMergeMode = $botOnly
-  if (-not $PersistentRestoreEnabled) {
+  if (-not $PersistentRestoreEnabled -and -not $PersistentApiReady) {
     $script:PersistentRestoreStatus = "disabled"
     Write-Skip "auto-restore is disabled by the user; saved data stays in panel storage and is not restored this session."
     return
@@ -1301,18 +1318,21 @@ function Restore-PersistentData {
     }
     if ($botOnly) {
       # Hanya subtree bot-project (database/session/config bot) yang direstore.
-      $savedBot = Join-Path $restoreSourceRoot "kochengsdex-data\bot-project"
+      foreach ($botFolder in @('bot-project','bot-state')) {
+      $savedBot = Join-Path $restoreSourceRoot "kochengsdex-data\$botFolder"
       if (Test-Path -LiteralPath $savedBot) {
-        $targetBot = "C:\KochengsdexData\bot-project"
+        $targetBot = "C:\KochengsdexData\$botFolder"
         if (-not (Test-Path -LiteralPath $targetBot)) { New-Item -ItemType Directory -Path $targetBot -Force | Out-Null }
-        & robocopy.exe $savedBot $targetBot /E /R:1 /W:1 /NFL /NDL /NJH /NJS /XD node_modules .venv | Out-Null
+        & robocopy.exe $savedBot $targetBot /E /XO /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /XD node_modules .venv | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "robocopy failed for bot-project with exit code $LASTEXITCODE" }
         $restored = @(Get-PersistentFilesResilient -Path $savedBot)
         $script:PersistentRestoredFiles += $restored.Count
         foreach ($file in $restored) { $script:PersistentRestoredBytes += [long]$file.Length }
-        Write-Ok "restored bot-project runtime state: $($restored.Count) file(s)"
+        if ($botFolder -eq 'bot-project') { Write-Ok "restored bot-project runtime state: $($restored.Count) file(s)" }
+        else { Write-Ok "restored bot-state runtime state: $($restored.Count) file(s)" }
       } else {
-        Write-Skip "archive has no bot-project runtime state to restore."
+        Write-Skip "archive has no $botFolder runtime state to restore."
+      }
       }
     } else {
     foreach ($source in (Get-PersistentSources)) {
@@ -1325,7 +1345,7 @@ function Restore-PersistentData {
       # dari arsip panel; Kocheng Runner tetap mengunduh kode project terbaru
       # dari panel saat Deploy dan mempertahankan state ini melewati deploy.
       $extraArgs = @()
-      if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XD", "node_modules", ".venv") }
+      if ($source.Name -eq "kochengsdex-data") { $extraArgs = @("/XO", "/XJ", "/XD", "node_modules", ".venv") }
       & robocopy.exe $saved $source.Path /E /R:1 /W:1 /NFL /NDL /NJH /NJS @extraArgs | Out-Null
       if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($source.Name) with exit code $LASTEXITCODE" }
       # Walk .NET tahan-error yang sama dengan fingerprint/snapshot:
