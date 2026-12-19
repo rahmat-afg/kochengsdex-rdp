@@ -31,7 +31,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-AGENT_VERSION = "1.22.1"
+AGENT_VERSION = "1.23.0"
 # FFmpeg global sesi RDP (build Windows Gyan Doshi essentials, terpin
 # versi + SHA256). Instalasi utama dilakukan setup.ps1 ke direktori
 # mesin ini sebelum runner distart; konstanta di sini adalah jalur
@@ -235,8 +235,8 @@ def detect_package_manager(project_dir: Path) -> tuple[str, str | None]:
     for pm, lockfile in (
         ("pnpm", "pnpm-lock.yaml"),
         ("yarn", "yarn.lock"),
-        ("npm", "package-lock.json"),
         ("npm", "npm-shrinkwrap.json"),
+        ("npm", "package-lock.json"),
     ):
         if (project_dir / lockfile).is_file():
             return pm, lockfile
@@ -448,13 +448,59 @@ def _has_windows_compiler() -> bool:
     return _MSVC_AVAILABLE
 
 
+def _npm_links(base: Path) -> dict[str, Path]:
+    """Rebuild links from local lock metadata only, never from ZIP symlinks."""
+    base = base.resolve()
+    pm, lock = detect_package_manager(base)
+    if pm != 'npm' or not lock:
+        return {}
+    packages = json.loads((base / lock).read_text(encoding='utf-8-sig')).get('packages', {})
+    links = {}
+    for name, item in packages.items():
+        if not item.get('link'):
+            continue
+        if not re.fullmatch(r'(?:node_modules/(?:@[\w.-]+/)?[\w.-]+/)*node_modules/(?:@[\w.-]+/)?[\w.-]+', name):
+            raise ValueError('Path link npm tidak aman.')
+        resolved = str(item.get('resolved') or '').removeprefix('file:')
+        source = (base / resolved).resolve()
+        if (any(part in ('.', '..') for part in name.split('/')) or base not in source.parents
+                or 'node_modules' in source.relative_to(base).parts or Path(resolved).is_absolute()):
+            raise ValueError('Link npm harus menuju library di dalam project.')
+        meta = source / 'package.json'
+        if not meta.is_file() or meta.is_symlink():
+            raise ValueError(f'Metadata library lokal tidak ditemukan untuk {name}.')
+        actual = json.loads(meta.read_text(encoding='utf-8-sig'))
+        expected = packages.get(resolved, {})
+        if any(expected.get(k) and expected[k] != actual.get(k) for k in ('name','version')):
+            raise ValueError(f'Metadata library lokal berbeda dari lockfile: {name}.')
+        links[name] = source
+    return links
+
+
+def _restore_npm_links(base: Path, node_exe: str) -> None:
+    base = base.resolve()
+    for name, source in _npm_links(base).items():
+        link = base / name
+        if link.parent.resolve() != link.parent or link.exists() or link.is_symlink():
+            raise RuntimeError(f'Tujuan link dependency bentrok: {name}')
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            # npm uses junctions on Windows; creating them needs no Developer Mode.
+            subprocess.run([node_exe, '-e', "require('fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                            str(source), str(link)], cwd=base, check=True, timeout=15, capture_output=True)
+        else:
+            link.symlink_to(source, target_is_directory=True)
+        if not link.samefile(source):
+            raise RuntimeError(f'Link dependency tidak cocok: {name}')
+
+
 def deps_manifest_hash(project_dir: Path, runtime: str) -> str:
     """Hash isi manifest dependency (package/lock atau requirements/pyproject)."""
     import hashlib
 
     digest = hashlib.sha256()
     if runtime == "node":
-        names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"]
+        names = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", '.npmrc']
     else:
         names = ["requirements.txt", "pyproject.toml", "Pipfile"]
     for name in names:
@@ -739,6 +785,9 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     parts = [p for p in rel_posix.replace("\\", "/").split("/") if p and p != "."]
     if not parts or any(p.lower() in _REGENERABLE_DIRS for p in parts):
         return False
+    # Modul seperti auth/login.py atau state/store.js tetap source, bukan kunci sesi.
+    if parts[-1].lower().endswith(('.py', '.pyw', '.js', '.mjs', '.cjs', '.ts', '.jsx', '.tsx', '.sh')):
+        return False
     # Folder berisi creds.json (nama bebas) adalah direktori sesi: seluruh
     # isinya (app-state-sync-key/pre-key/sender-key/dst.) state runtime.
     if _is_under_creds_dir(rel_posix, creds_dirs):
@@ -746,6 +795,8 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     if any(p.lower() in _RUNTIME_STATE_DIRS for p in parts):
         return True
     name = parts[-1].lower()
+    if _runtime_database_name(name):
+        return True
     if name == "creds.json":
         return True
     # File pendamping SQLite WAL: transaksi terbaru bisa hanya ada di
@@ -754,7 +805,121 @@ def _is_runtime_state_path(rel_posix: str, creds_dirs: set[str] | None = None) -
     # .db lama dan user/data terakhir tampak lenyap).
     if name.endswith(("-wal", "-shm", "-journal")):
         return True
-    return name.endswith(_RUNTIME_STATE_SUFFIXES)
+    return name.endswith(_RUNTIME_STATE_SUFFIXES + ('.session', '.db3'))
+
+
+def _runtime_database_name(name):
+    name = name.lower()
+    return (name.endswith(('.db','.db3','.sqlite','.sqlite3','.json','.jsonl','.ndjson','.ldb','.rdb','.dbm','.mdb'))
+            and name not in ('package.json','package-lock.json','npm-shrinkwrap.json','tsconfig.json','jsconfig.json',
+                             'creds.json','am_session.json','amprem2_session.json'))
+
+
+def _sqlite_header(path: Path) -> bool:
+    if path.is_symlink() or path.stat().st_size < 16:
+        return False
+    with path.open('rb') as stream:
+        return stream.read(16) == b'SQLite format 3\x00'
+
+
+def _database_references(root: Path) -> set[str]:
+    """Literal paths only. Never evaluate code, follow URLs or read outside this project."""
+    found = set()
+    pattern = re.compile(
+        r'''(?ix)(?:sqlite3?\.connect\(|(?:new\s+)?(?:sqlite3\.)?database\(|'''
+        r'''(?:database_url|db_path|database_path|db_file|storage|filename)["']?\s*[:=])'''
+        r'''\s*["']?(?:sqlite:///)?([\w./\\-]{1,240})(?:["'\s,)]|$)'''
+    )
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DELTA_EXCLUDE_DIRS | {'__pycache__'} and not _is_staging_dir_name(d)]
+        for leaf in files:
+            path = Path(base) / leaf
+            if path.suffix.lower() not in ('.py', '.js', '.ts', '.mjs', '.cjs', '.cfg', '.ini', '.toml', '.json', '.yml', '.yaml') and leaf != '.env':
+                continue
+            if path.is_symlink() or root.resolve() not in path.resolve().parents:
+                continue
+            with path.open('rb') as handle:
+                text = handle.read(256 * 1024).decode('utf-8', 'ignore')
+            for match in pattern.finditer(text):
+                rel = Path(match[1].replace('\\', '/'))
+                if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+                    continue
+                for parent in (root, path.parent):
+                    candidate = parent / rel
+                    if (candidate.is_file() and not candidate.is_symlink() and root.resolve() in candidate.resolve().parents
+                            and _sqlite_header(candidate)):
+                        found.add(candidate.relative_to(root).as_posix())
+    return found
+
+
+def _stage_databases(spec_path: str, staging: str, report_path: str) -> None:
+    """Batch PowerShell -> Python. Output contains indices only, never DB contents."""
+    items = json.loads(Path(spec_path).read_text(encoding='utf-8-sig'))
+    root = Path(staging).resolve()
+    saved = []
+    for i, item in enumerate(items):
+        source = Path(item['FullName'])
+        rel = item['Relative'].replace('\\', '/')
+        dest = root / item['Source'] / rel
+        if root not in dest.resolve().parents or source.is_symlink():
+            raise ValueError('Lokasi snapshot ditolak.')
+        if source.name.lower().endswith(('-wal', '-shm', '-journal')):
+            main = source.with_name(source.name.rsplit('-', 1)[0])
+            if main.is_file() and _sqlite_header(main):
+                saved.append(i)
+                continue
+        if _sqlite_header(source):
+            _snapshot_database(source, dest)
+            saved.append(i)
+        elif rel.lower().endswith(('.db', '.db3', '.sqlite', '.sqlite3', '.session', '/creds.json')) and not source.stat().st_size:
+            raise ValueError('Database atau sesi kosong; snapshot dibatalkan.')
+    Path(report_path).write_text(json.dumps(saved), encoding='ascii')
+
+
+def _sqlite_logical_digest(path: Path) -> str:
+    from contextlib import closing
+    import sqlite3
+    digest = hashlib.sha256()
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        if conn.execute('PRAGMA integrity_check').fetchmany(2) != [('ok',)]:
+            raise RuntimeError('Database gagal integrity_check.')
+        for line in conn.iterdump():
+            if '__koch_runtime' in line:
+                continue
+            digest.update(line.encode('utf-8', 'surrogatepass'))
+            digest.update(b'\n')
+    return digest.hexdigest()
+
+
+def _runtime_entry_digest(path: Path, sqlite: bool) -> str:
+    return _sqlite_logical_digest(path) if sqlite else _runner_sha256(path)
+
+
+def _snapshot_database(source: Path, destination: Path) -> None:
+    """Gunakan transaksi SQLite, termasuk WAL; jangan memodifikasi sumber."""
+    from contextlib import closing
+    import sqlite3
+
+    deadline = time.monotonic() + 90
+    def progress(status, remaining, total):
+        if time.monotonic() > deadline:
+            raise TimeoutError('Snapshot SQLite belum stabil.')
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as td:
+        temp = Path(td) / 'snapshot'
+        with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            with closing(sqlite3.connect(temp)) as output:
+                db.backup(output, pages=256, progress=progress, sleep=0.1)
+                output.execute('PRAGMA trusted_schema=OFF')
+                output.execute('PRAGMA journal_mode=DELETE')
+                if output.execute('PRAGMA integrity_check').fetchmany(2) != [('ok',)]:
+                    raise RuntimeError('Snapshot SQLite gagal integrity_check.')
+        if not _sqlite_header(temp):
+            raise RuntimeError('Snapshot SQLite kosong.')
+        for suffix in ('-wal', '-shm', '-journal'):
+            Path(str(destination) + suffix).unlink(missing_ok=True)  # hanya staging
+        os.replace(temp, destination)
 
 
 def _installed_package_names(project_dir: Path, runtime: str) -> set[str]:
@@ -935,7 +1100,7 @@ def parse_ffmpeg_version(text: str) -> tuple[int, ...] | None:
     'ffmpeg version 9.1-essentials_build-...'). Build git/master
     ('N-117707-g...') tidak cocok pola ini dan dianggap tidak
     memenuhi pin — disengaja agar instalasi terpin yang dipakai."""
-    match = re.search(r"ffmpeg version (\d+(?:\.\d+)+)", text or "")
+    match = re.search(r"(?:ffmpeg|ffprobe) version n?(\d+(?:\.\d+)+)", text or "")
     if not match:
         return None
     return tuple(int(part) for part in match.group(1).split("."))
@@ -948,7 +1113,11 @@ def _ffmpeg_version_tuple(exe: str | Path) -> tuple[int, ...] | None:
         )
     except Exception:
         return None
-    return parse_ffmpeg_version((out.stdout or "") + (out.stderr or ""))
+    if out.returncode:
+        return None
+    text = (out.stdout or "") + (out.stderr or "")
+    expected = "ffprobe" if Path(exe).stem.lower() == "ffprobe" else "ffmpeg"
+    return parse_ffmpeg_version(text) if text.startswith(expected + " version ") else None
 
 
 def _ffmpeg_version_satisfies(version: tuple[int, ...] | None) -> bool:
@@ -960,14 +1129,38 @@ def _ffmpeg_version_satisfies(version: tuple[int, ...] | None) -> bool:
 
 
 def ffmpeg_ready_in(bin_dir: Path) -> bool:
-    """True bila ffmpeg.exe + ffprobe.exe ada di bin_dir dan versi
-    ffmpeg memenuhi pin. Tidak menjalankan ffprobe di sini — _ensure
-    memverifikasi ffprobe terpisah saat jalur PATH yang ditemukan."""
+    """Kedua program harus bisa dijalankan, bukan sekadar ada di disk."""
     ffmpeg_exe = bin_dir / "ffmpeg.exe"
     ffprobe_exe = bin_dir / "ffprobe.exe"
     if not ffmpeg_exe.is_file() or not ffprobe_exe.is_file():
         return False
-    return _ffmpeg_version_satisfies(_ffmpeg_version_tuple(ffmpeg_exe))
+    return all(_ffmpeg_version_satisfies(_ffmpeg_version_tuple(p)) for p in (ffmpeg_exe, ffprobe_exe))
+
+
+def _download_ffmpeg(path: Path, shutdown, emit) -> None:
+    # Rilis vendor yang sama melalui dua host; kedua arsip wajib cocok dengan pin.
+    mirror = (f"https://github.com/GyanD/codexffmpeg/releases/download/{FFMPEG_VERSION}/"
+              f"ffmpeg-{FFMPEG_VERSION}-essentials_build.zip")
+    urls = (FFMPEG_ZIP_URL, mirror, mirror)
+    for attempt, url in enumerate(urls, 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "KochengRunner"})
+            with urllib.request.urlopen(req, timeout=45) as response, path.open("wb") as out:
+                while block := response.read(1024 * 1024):
+                    if out.tell() + len(block) > 256 * 1024 * 1024:
+                        raise RuntimeError("Arsip FFmpeg melebihi batas ukuran")
+                    out.write(block)
+            if _sha256_of(path) != FFMPEG_ZIP_SHA256:
+                raise RuntimeError("Checksum FFmpeg tidak sesuai pin")
+            return
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == len(urls) or (isinstance(exc, urllib.error.HTTPError)
+                                        and exc.code not in (408, 429, 500, 502, 503, 504)):
+                raise
+            delay = 2 ** attempt
+            emit(f"Unduhan FFmpeg gagal ({exc}); coba lagi {attempt + 1}/3 dalam {delay} detik.", "stderr")
+            if shutdown.wait(delay):
+                raise RuntimeError("Runner dihentikan") from exc
 
 
 def _sha256_of(path: Path) -> str:
@@ -991,18 +1184,22 @@ def install_ffmpeg_zip(zip_path: Path, bin_dir: Path) -> bool:
         if _sha256_of(zip_path) != FFMPEG_ZIP_SHA256:
             return False
         wanted = {"ffmpeg.exe", "ffprobe.exe"}
-        found: dict[str, bytes] = {}
+        found = {}
         with zipfile.ZipFile(zip_path) as archive:
             for info in archive.infolist():
                 normalized = info.filename.replace("\\", "/").lower()
                 leaf = normalized.rsplit("/", 1)[-1]
                 if leaf in wanted and "/bin/" in normalized:
-                    found[leaf] = archive.read(info)
-        if set(found) != wanted:
-            return False
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        for leaf, data in found.items():
-            (bin_dir / leaf).write_bytes(data)
+                    found[leaf] = info
+            if set(found) != wanted:
+                return False
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=bin_dir) as tmp:
+                for leaf, info in found.items():
+                    with archive.open(info) as src, (Path(tmp) / leaf).open("xb") as out:
+                        shutil.copyfileobj(src, out, 1024 * 1024)
+                for leaf in found:
+                    (Path(tmp) / leaf).replace(bin_dir / leaf)
         return True
     except Exception:
         return False
@@ -1037,9 +1234,9 @@ def lockfile_in_sync(project_dir: Path) -> bool | None:
     generik 'exit code 1' di tengah instalasi.
     """
     pkg = project_dir / "package.json"
-    lock = project_dir / "package-lock.json"
+    lock = project_dir / "npm-shrinkwrap.json"
     if not lock.is_file():
-        lock = project_dir / "npm-shrinkwrap.json"
+        lock = project_dir / "package-lock.json"
     if not pkg.is_file() or not lock.is_file():
         return None
     try:
@@ -1423,6 +1620,32 @@ def _process_time_ticks(pid: int) -> int | None:
         return None
 
 
+class _DependencyZipStream:
+    """ZIP non-seekable: header tidak ditulis ulang, SHA dihitung sambil menulis."""
+
+    def __init__(self, output, limit):
+        import hashlib
+
+        self.output = output
+        self.digest = hashlib.sha256()
+        self.size = 0
+        self.limit = limit
+
+    def write(self, data):
+        if self.size + len(data) > self.limit:
+            raise RuntimeError("Cache dependency melebihi batas ukuran ZIP.")
+        written = self.output.write(data)
+        self.digest.update(data)
+        self.size += written
+        return written
+
+    def tell(self):
+        return self.size
+
+    def flush(self):
+        self.output.flush()
+
+
 class KochRunner:
     def __init__(self, config: dict):
         self.config = config
@@ -1461,6 +1684,7 @@ class KochRunner:
         self._preferred_node_major: int | None = None
         self._preferred_python_version: str | None = None
         self._deps_cache_enabled = bool(config.get("deps_cache_enabled", True))
+        self._deps_watchers = threading.BoundedSemaphore(2)
         self._deps_cache_max_mb = int(config.get("deps_cache_max_mb") or 512)
         self._cpu_sample: tuple[int, float, int] | None = None  # (pid, monotonic, ticks 100ns)
         self._stdin_lock = threading.Lock()
@@ -1469,6 +1693,11 @@ class KochRunner:
         self._baseline_version_id = ""
         self._delta_thread: threading.Thread | None = None
         self._delta_lock = threading.Lock()
+        self._runtime_lock = threading.RLock()
+        self._runtime_project = None
+        self._runtime_revision = None
+        self._runtime_fingerprint = None
+        self._runtime_files = {}
         self._exit_reason = "shutdown"
         self._auto_start_done = False
         self._auto_start_attempts = 0
@@ -1653,45 +1882,43 @@ class KochRunner:
         console: bot tetap distart, fitur ffmpeg-nya yang gagal —
         sesi tidak boleh mati karena unduhan opsional ini.
         """
-        if self._ffmpeg_ensure_attempted:
-            return
-        self._ffmpeg_ensure_attempted = True
         try:
             for bin_dir in self._ffmpeg_bin_dirs():
                 if ffmpeg_ready_in(bin_dir):
+                    self._ffmpeg_ensure_attempted = True
+                    self._media_bin = bin_dir
                     self.emit(f"FFmpeg {FFMPEG_VERSION} siap di {bin_dir}.")
                     return
-            path_value = self._child_env().get("PATH", "")
-            ffmpeg_found = shutil.which("ffmpeg", path=path_value or None)
-            ffprobe_found = shutil.which("ffprobe", path=path_value or None)
-            if (
-                ffmpeg_found
-                and ffprobe_found
-                and _ffmpeg_version_satisfies(_ffmpeg_version_tuple(ffmpeg_found))
-                and _ffmpeg_version_tuple(ffprobe_found) is not None
-            ):
-                self.emit(f"FFmpeg dari PATH sesi dipakai ({ffmpeg_found}).")
+            windows = sys.platform.startswith("win")
+            for entry in self._child_env().get("PATH", "").split(os.pathsep):
+                if not os.path.isabs(entry):
+                    continue
+                tools = [Path(entry) / (name + (".exe" if windows else "")) for name in ("ffmpeg", "ffprobe")]
+                if not all(p.is_file() for p in tools):
+                    continue
+                versions = [_ffmpeg_version_tuple(p) for p in tools]
+                if all(versions) and (not windows or all(map(_ffmpeg_version_satisfies, versions))):
+                    self._media_bin = Path(entry)
+                    self.emit(f"FFmpeg dan FFprobe dari PATH sesi dipakai ({entry}).")
+                    return
+            if not windows:
+                self.emit("WARNING: FFmpeg/FFprobe sistem tidak tersedia di PATH.", "stderr")
                 return
+            if self._ffmpeg_ensure_attempted:
+                return
+            self._ffmpeg_ensure_attempted = True
             self.emit("FFmpeg belum tersedia; mengunduh build terpin Kochengsdex ...")
             targets = self._ffmpeg_bin_dirs()
             last_error: Exception | None = None
-            for target in targets:
-                try:
-                    with tempfile.TemporaryDirectory(prefix="koch-ffmpeg-") as tmp:
-                        zip_path = Path(tmp) / "ffmpeg.zip"
-                        request = urllib.request.Request(
-                            FFMPEG_ZIP_URL, headers={"User-Agent": "KochengRunner"}
-                        )
-                        with urllib.request.urlopen(request, timeout=600) as response, zip_path.open("wb") as out:
-                            shutil.copyfileobj(response, out, length=1024 * 1024)
-                        if not install_ffmpeg_zip(zip_path, target):
-                            raise RuntimeError("checksum FFmpeg tidak cocok dengan pin")
-                    if ffmpeg_ready_in(target):
+            with tempfile.TemporaryDirectory(prefix="koch-ffmpeg-") as tmp:
+                zip_path = Path(tmp) / "ffmpeg.zip"
+                _download_ffmpeg(zip_path, self._shutdown, self.emit)
+                for target in targets:
+                    if install_ffmpeg_zip(zip_path, target) and ffmpeg_ready_in(target):
+                        self._media_bin = target
                         self.emit(f"FFmpeg {FFMPEG_VERSION} terpasang di {target} (checksum terverifikasi).")
                         return
-                    raise RuntimeError("verifikasi ffmpeg -version setelah pasang gagal")
-                except Exception as exc:  # coba direktori berikutnya (fallback)
-                    last_error = exc
+                    last_error = RuntimeError(f"Pemasangan atau verifikasi FFmpeg/FFprobe gagal di {target}")
             self.emit(
                 f"WARNING: FFmpeg tidak dapat dipasang otomatis sesi ini ({last_error}); "
                 "bot tetap dijalankan, fitur yang membutuhkan ffmpeg mungkin gagal sampai sesi berikutnya.",
@@ -1728,6 +1955,8 @@ class KochRunner:
             seen.add(key)
             entries.append(entry)
 
+        if getattr(self, "_media_bin", None):
+            _add(str(self._media_bin))
         for bin_dir in self._ffmpeg_bin_dirs():
             if bin_dir.is_dir():
                 _add(str(bin_dir))
@@ -1998,7 +2227,7 @@ class KochRunner:
             try:
                 return self.panel.call("GET", "/api/agent3/project/manifest", timeout=30)
             except PanelHttpError as exc:
-                if exc.status == 401:
+                if exc.status in (401,403,409):
                     raise
                 last_exc = exc
                 self.emit(f"Permintaan manifest gagal (percobaan {attempt + 1}/3): {exc}", "stderr")
@@ -2046,8 +2275,6 @@ class KochRunner:
 
     def _download_project_files(self, entries: list[dict], staging: Path, total_files: int) -> int:
         """Unduh file tertentu (delta) ke staging dengan verifikasi SHA-256."""
-        import hashlib
-
         downloaded = 0
         for index, entry in enumerate(entries, start=1):
             rel = str(entry.get("path") or "").replace("\\", "/")
@@ -2056,7 +2283,7 @@ class KochRunner:
                 raise RuntimeError(f"Path tidak aman dalam manifest: {rel}")
             if total_files <= 50 or index % 25 == 0 or index == len(entries):
                 pct = int(index * 100 / max(1, len(entries)))
-                self.emit(f"Mengunduh file project {index}/{len(entries)} ({pct}%): {'/'.join(parts)}")
+                self.emit(f"Mengunduh file project {index}/{len(entries)} ({pct}%)")
             dest = staging.joinpath(*parts)
             digest = self.panel.download("/".join(parts), dest)
             if entry.get("sha256") and digest != entry["sha256"]:
@@ -2064,7 +2291,204 @@ class KochRunner:
             downloaded += 1
         return downloaded
 
+    def _state_url(self, project, revision):
+        return f'/api/agent3/project/runtime?project={int(project)}&revision={revision}'
+
+    def _runtime_marker_path(self):
+        return self.project_dir.parent / '.koch-runtime-owner.json'
+
+    def _write_runtime_marker(self):
+        try:
+            self._runtime_marker_path().write_text(json.dumps(
+                {'project': self._runtime_project, 'revision': self._runtime_revision}), encoding='utf-8')
+        except OSError:
+            pass
+
+    def _load_runtime_marker(self):
+        try:
+            data = json.loads(self._runtime_marker_path().read_text(encoding='utf-8'))
+            if isinstance(data.get('project'), int):
+                self._runtime_project = data['project']
+            if isinstance(data.get('revision'), str):
+                self._runtime_revision = data['revision']
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _runtime_files_from_archive(self, archive):
+        prefix = 'persistent-data/kochengsdex-data/bot-project/'
+        with zipfile.ZipFile(archive) as z:
+            sidecar = 'persistent-data/__koch_runtime.json'
+            if sidecar in z.namelist():
+                data = json.loads(z.read(sidecar))
+                return {str(k): {'seq': int(v.get('seq') or 0), 'digest': str(v.get('digest') or '')}
+                        for k, v in (data.get('files') or {}).items()}
+            result = {}
+            with tempfile.TemporaryDirectory(prefix='koch-runtime-legacy-') as tmp:
+                for info in z.infolist():
+                    if not info.filename.startswith(prefix):
+                        continue
+                    rel = info.filename.removeprefix(prefix)
+                    tmp_path = Path(tmp) / 'entry'
+                    with z.open(info) as src, tmp_path.open('wb') as out:
+                        shutil.copyfileobj(src, out)
+                    result[rel] = {'seq': 1, 'digest': _runtime_entry_digest(tmp_path, _sqlite_header(tmp_path))}
+            return result
+
+    def _load_runtime_manifest(self, project, revision):
+        if not revision or revision == 'new':
+            self._runtime_files = {}
+            return
+        with tempfile.TemporaryDirectory(dir=self.project_dir.parent, prefix='.runtime-load-') as tmp:
+            archive = Path(tmp) / 'runtime.zip'
+            self.panel.download_to(self._state_url(project, revision), archive)
+            self._runtime_files = self._runtime_files_from_archive(archive)
+
+    def _prepare_runtime_for_deploy(self, project, revision):
+        self._load_runtime_marker()
+        # Runner baru belum punya workspace lokal untuk disimpan.
+        # Pulihkan revisi panel di staging sebelum menetapkan pemilik.
+        if self._runtime_project is None and not self.project_dir.exists():
+            return False
+        if self._runtime_project not in (None, project):
+            return False
+        self._runtime_project = project
+        if revision and revision != 'new':
+            if self._runtime_revision and revision != self._runtime_revision:
+                raise RuntimeError('Revisi database berbeda. Workspace lama dipertahankan.')
+            self._runtime_revision = revision
+            if not self._runtime_files:
+                self._load_runtime_manifest(project, revision)
+        elif not self._runtime_revision:
+            self._runtime_revision = 'new'
+        self._save_runtime(skip_if_empty=True)
+        return True
+
+    def _save_runtime(self, force=False, skip_if_empty=False):
+        import zipfile
+        with self._runtime_lock:
+            if not self._runtime_project or not self._runtime_revision:
+                return
+            root = self.project_dir.resolve()
+            if not root.is_dir():
+                raise RuntimeError('Workspace database tidak tersedia.')
+            sources = {}
+            fingerprint = {}
+            creds = _find_creds_dirs(root)
+            def incomplete(exc):
+                raise RuntimeError('Pemindaian database tidak lengkap.') from exc
+            for directory, dirs, files in os.walk(root, onerror=incomplete):
+                dirs[:] = [d for d in dirs if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
+                           and not (Path(directory)/d).is_symlink() and not d.startswith('.fm-')]
+                for name in files:
+                    path = Path(directory) / name
+                    rel = path.relative_to(root).as_posix()
+                    if (name.lower().endswith(('-wal','-shm','-journal')) or path.is_symlink()
+                            or root not in path.resolve().parents or _is_under_creds_dir(rel,creds)):
+                        continue
+                    sqlite = _sqlite_header(path)
+                    if not sqlite and not _runtime_database_name(name):
+                        continue
+                    stat = path.stat()
+                    wal = Path(str(path)+'-wal')
+                    extra = wal.stat() if sqlite and wal.is_file() else None
+                    fingerprint[rel] = (stat.st_mtime_ns,stat.st_size,extra and extra.st_mtime_ns,extra and extra.st_size)
+                    sources[rel] = (path,sqlite)
+            if not sources:
+                if self._runtime_revision != 'new' and not skip_if_empty:
+                    raise RuntimeError('Database lokal hilang. Versi VPS dipertahankan.')
+                return
+            if not force and fingerprint == self._runtime_fingerprint:
+                return
+            with tempfile.TemporaryDirectory(dir=root.parent,prefix='.runtime-save-') as tmp:
+                archive = Path(tmp)/'runtime.zip'
+                snapdir = Path(tmp)/'snapshots'
+                snapdir.mkdir()
+                entries = {}
+                staged = []
+                for index, (rel, (path, sqlite)) in enumerate(sorted(sources.items())):
+                    snapshot = snapdir / str(index)
+                    if sqlite:
+                        if not path.stat().st_size or not _sqlite_header(path):
+                            raise RuntimeError(f'Database SQLite tidak valid: {rel}')
+                        _snapshot_database(path, snapshot)
+                        digest = _sqlite_logical_digest(snapshot)
+                    else:
+                        before = _runner_sha256(path)
+                        shutil.copyfile(path, snapshot)
+                        if _runner_sha256(snapshot) != before or _runner_sha256(path) != before:
+                            raise RuntimeError(f'Data berubah saat disalin: {rel}')
+                        digest = before
+                    prior = self._runtime_files.get(rel) or {}
+                    seq = int(prior.get('seq') or 0)
+                    if prior.get('digest') != digest:
+                        seq += 1
+                    entries[rel] = {'seq': seq, 'digest': digest}
+                    staged.append((rel, snapshot))
+                manifest_bytes = json.dumps({'format': 'koch-runtime-v1', 'files': entries},
+                                            sort_keys=True, separators=(',', ':')).encode()
+                with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=2) as z:
+                    z.writestr('persistent-data/__koch_runtime.json', manifest_bytes)
+                    for rel, snapshot in staged:
+                        z.write(snapshot, 'persistent-data/kochengsdex-data/bot-project/' + rel)
+                digest = hashlib.sha256(manifest_bytes).hexdigest()
+                response = self.panel.upload_file(self._state_url(self._runtime_project, self._runtime_revision), archive, timeout=90)
+                if not response.get('ok') or response.get('revision') != digest:
+                    raise RuntimeError('VPS belum mengonfirmasi database.')
+                self._runtime_revision = digest
+                self._runtime_files = entries
+                self._runtime_fingerprint = fingerprint
+                self._write_runtime_marker()
+
+    def _restore_runtime(self, staging, project, revision):
+        import zipfile
+        if not revision or revision == 'new':
+            return
+        if not re.fullmatch('[a-f0-9]{64}', revision):
+            raise RuntimeError('Revisi database tidak valid.')
+        prefix = 'persistent-data/kochengsdex-data/bot-project/'
+        sidecar = 'persistent-data/__koch_runtime.json'
+        with tempfile.TemporaryDirectory(dir=staging.parent, prefix='.runtime-fetch-') as tmp:
+            archive = Path(tmp) / 'runtime.zip'
+            self.panel.download_to(self._state_url(project, revision), archive)
+            with zipfile.ZipFile(archive) as z:
+                actual = hashlib.sha256(z.read(sidecar)).hexdigest() if sidecar in z.namelist() else _runner_sha256(archive)
+                if actual != revision:
+                    raise RuntimeError('Checksum database VPS tidak cocok.')
+                files_map = self._runtime_files_from_archive(archive)
+                for info in z.infolist():
+                    if info.filename == sidecar:
+                        continue
+                    rel = info.filename.removeprefix(prefix)
+                    dest = staging / rel
+                    if (not info.filename.startswith(prefix) or not info.file_size or ':' in rel or '\\' in rel
+                            or '..' in rel.split('/') or staging.resolve() not in dest.resolve().parents):
+                        raise RuntimeError('Entri database tidak aman.')
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    incoming = Path(tmp) / 'incoming'
+                    with z.open(info) as src, incoming.open('wb') as out:
+                        shutil.copyfileobj(src, out)
+                    sqlite = _sqlite_header(incoming)
+                    expected = files_map.get(rel) or {}
+                    if _runtime_entry_digest(incoming, sqlite) != expected.get('digest'):
+                        raise RuntimeError(f'Digest database tidak cocok: {rel}')
+                    if sqlite:
+                        _snapshot_database(incoming, dest)
+                    elif _runtime_database_name(dest.name):
+                        os.replace(incoming, dest)
+                    else:
+                        raise RuntimeError('Format data runtime tidak didukung.')
+                    if not dest.stat().st_size:
+                        raise RuntimeError('Database hasil restore kosong.')
+                self._runtime_files = files_map
+                self._runtime_project, self._runtime_revision = project, revision
+                self._write_runtime_marker()
+
     def ensure_project_files(self) -> None:
+        with self._runtime_lock:
+            self._save_runtime()
+            self._deploy_project_files()
+
+    def _deploy_project_files(self) -> None:
         """Deploy dari storage panel: manifest -> arsip -> verifikasi -> swap.
 
         File Manager website adalah satu-satunya sumber project
@@ -2084,6 +2508,8 @@ class KochRunner:
         manifest = self._fetch_manifest()
         files = manifest.get("files") or []
         total = int(manifest.get("total_bytes") or 0)
+        if not files:
+            raise RuntimeError('Manifest kosong; workspace sebelumnya dipertahankan. Periksa file project aktif.')
         if total > 1024 * 1024 * 1024:
             raise RuntimeError(f"Ukuran project ({total} byte) melebihi batas unduh agent (1 GB).")
         version_id = str(manifest.get("version_id") or "")
@@ -2091,6 +2517,7 @@ class KochRunner:
             f"Manifest diterima dalam {time.monotonic() - started:.1f} detik: {len(files)} file "
             f"({total / 1048576:.2f} MB)" + (f", versi project {version_id[:12]}" if version_id else "") + "."
         )
+        same_owner = self._prepare_runtime_for_deploy(manifest.get('project_id'), manifest.get('runtime_revision'))
         self.emit("Menyiapkan direktori project...")
         staging = self.project_dir.parent / f"{self.project_dir.name}.staging-{os.getpid()}"
         if staging.exists():
@@ -2132,7 +2559,7 @@ class KochRunner:
                 for attempt in range(2):
                     try:
                         self.panel.download_to(
-                            "/api/agent3/project/archive",
+                            '/api/agent3/project/archive' + (f'?version_id={version_id}' if re.fullmatch('[a-f0-9]{64}', version_id) else ''),
                             zip_path,
                             on_progress=_progress,
                             should_abort=lambda: (
@@ -2184,30 +2611,60 @@ class KochRunner:
         # Pertahankan dependency terpasang (root dan subfolder aplikasi)
         # agar Start berikutnya tidak menginstal ulang tanpa kebutuhan;
         # kecocokan manifest diperiksa ensure_deps via state-hash.
+        project = manifest.get('project_id')
+        if same_owner:
+            self._preserve_runtime_state(staging, {str(e.get('path') or '').replace('\\', '/') for e in files})
+        self._restore_runtime(staging, project, self._runtime_revision if same_owner else manifest.get('runtime_revision'))
+        self._verify_restored_databases(staging)
+        self._verify_restored_sessions(staging)
         preserved: list[str] = []
         roots = [self.project_dir]
         if self.project_dir.is_dir():
             roots += [d for d in self.project_dir.iterdir() if d.is_dir() and d.name not in {"node_modules", ".venv"}]
-        for old_base in roots:
-            rel_base = old_base.relative_to(self.project_dir)
-            for dirname in ("node_modules", ".venv"):
-                carried = old_base / dirname
-                target = staging / rel_base / dirname
-                if carried.is_dir() and not target.exists():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(carried), str(target))
-                    preserved.append(str(rel_base / dirname).replace("\\", "/"))
-        self._preserve_runtime_state(
-            staging,
-            {str(entry.get("path") or "").replace("\\", "/") for entry in files},
-        )
+        previous = self.project_dir.with_name(self.project_dir.name + '.staging-old-' + uuid.uuid4().hex)
         if self.project_dir.exists():
-            shutil.rmtree(self.project_dir)
-        os.replace(staging, self.project_dir)
+            os.replace(self.project_dir, previous)
+        moved = []
+        try:
+            for old_base in roots:
+                rel_base = old_base.relative_to(self.project_dir)
+                for dirname in ('node_modules', '.venv'):
+                    carried = previous / rel_base / dirname
+                    target = staging / rel_base / dirname
+                    if carried.is_dir() and not carried.is_symlink() and not target.exists():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(carried, target)
+                        moved.append((target, carried))
+                        preserved.append((rel_base / dirname).as_posix())
+            os.replace(staging, self.project_dir)
+        except BaseException:
+            try:
+                for target, carried in reversed(moved):
+                    os.replace(target, carried)
+            finally:
+                if previous.exists() and not self.project_dir.exists():
+                    os.replace(previous, self.project_dir)
+            raise
         # Konfirmasi ke panel: workspace runner benar-benar sudah memakai
         # versi project ini, bukan sekadar manifest yang pernah diminta.
-        self._confirm_project_version(version_id, manifest.get("generation"))
+        confirmed = self._confirm_project_version(version_id, manifest.get("generation"))
+        if not confirmed and manifest.get('project_id'):
+            raise RuntimeError('Versi workspace belum dikonfirmasi panel. Start dibatalkan; salinan sebelumnya dipertahankan.')
+        if not same_owner:
+            self._runtime_project = project
+            self._runtime_revision = manifest.get('runtime_revision') or 'new'
+            self._runtime_files = {}
+            self._write_runtime_marker()
+        elif not self._runtime_project:
+            self._runtime_project = project
+            self._runtime_revision = self._runtime_revision or 'new'
+            self._write_runtime_marker()
+        self._runtime_fingerprint = None
         self._set_project_baseline(files, version_id)
+        if previous.exists() and confirmed:
+            shutil.rmtree(previous, ignore_errors=True)
+        elif previous.exists():
+            self.emit('Versi belum terkonfirmasi panel. Workspace sebelumnya dipertahankan.', 'stderr')
         if preserved:
             self.emit(f"Dependency sesi ini dipertahankan: {', '.join(preserved)}.")
         self.emit(
@@ -2282,7 +2739,11 @@ class KochRunner:
         # Direktori sesi aktual (folder berisi creds.json, nama bebas)
         # dipertahankan utuh — bukan hanya file creds.json-nya.
         creds_dirs = _find_creds_dirs(self.project_dir)
-        for root, dirs, filenames in os.walk(self.project_dir):
+        referenced = _database_references(self.project_dir)
+        def walk_error(exc):
+            raise RuntimeError('Pemindaian state gagal; workspace belum diganti.') from exc
+
+        for root, dirs, filenames in os.walk(self.project_dir, onerror=walk_error):
             dirs[:] = [
                 d for d in dirs
                 if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
@@ -2290,7 +2751,14 @@ class KochRunner:
             for name in filenames:
                 source = Path(root) / name
                 rel = source.relative_to(self.project_dir).as_posix()
-                if not _is_runtime_state_path(rel, creds_dirs):
+                if source.is_symlink() or self.project_dir.resolve() not in source.resolve().parents:
+                    continue
+                if name.lower().endswith(('-wal', '-shm', '-journal')):
+                    main = source.with_name(name.rsplit('-', 1)[0])
+                    if main.is_file() and _sqlite_header(main):
+                        continue
+                sqlite = rel in referenced or _sqlite_header(source)
+                if not sqlite and not _is_runtime_state_path(rel, creds_dirs):
                     continue
                 # State runtime dari disk (restore arsip sesi) MENANG atas
                 # salinan manifest panel — termasuk bila path-nya ada di
@@ -2299,16 +2767,19 @@ class KochRunner:
                 target = staging.joinpath(*rel.split("/"))
                 try:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists():
-                        target.unlink()
-                    shutil.move(str(source), str(target))
+                    if not source.stat().st_size and target.exists() and target.stat().st_size:
+                        raise RuntimeError('State kosong tidak boleh menggantikan data project.')
+                    if sqlite:
+                        _snapshot_database(source, target)
+                    else:
+                        shutil.copy2(source, target)
+                        if _runner_sha256(source) != _runner_sha256(target):
+                            raise RuntimeError('State berubah saat disalin; deploy dibatalkan.')
                     preserved.append(rel)
                 except OSError as exc:
-                    self.emit(f"State runtime {rel} gagal dipertahankan saat deploy: {exc}", "stderr")
+                    raise RuntimeError('State gagal dipertahankan; project lama tetap utuh.') from exc
         if preserved:
-            shown = ", ".join(preserved[:10])
-            extra = f" (+{len(preserved) - 10} lainnya)" if len(preserved) > 10 else ""
-            self.emit(f"State runtime bot dipertahankan melewati deploy ({len(preserved)} file): {shown}{extra}")
+            self.emit(f"State runtime bot dipertahankan melewati deploy ({len(preserved)} file).")
         return preserved
 
     # -- delta perubahan langsung di RDP (satu watcher ringan per runner) --
@@ -2330,12 +2801,14 @@ class KochRunner:
                 continue
             if any(p.lower() in _DELTA_EXCLUDE_DIRS or _is_staging_dir_name(p) for p in parts):
                 continue
-            if _is_runtime_state_path(rel, creds_dirs):
+            if entry.get('sqlite') or _is_runtime_state_path(rel, creds_dirs):
                 continue
             target = self.project_dir.joinpath(*parts)
             try:
                 stat = target.stat()
             except OSError:
+                continue
+            if _sqlite_header(target):
                 continue
             baseline[rel] = {
                 "size": int(stat.st_size),
@@ -2355,10 +2828,14 @@ class KochRunner:
         # delta: perubahan kuncinya yang konstan tidak boleh membanjiri
         # paket delta — sesi/db disinkronkan lewat arsip persistent.
         creds_dirs = _find_creds_dirs(self.project_dir)
-        for root, dirs, filenames in os.walk(self.project_dir):
+        def incomplete(exc):
+            raise RuntimeError('Scan delta tidak lengkap; penghapusan tidak dikirim.') from exc
+
+        for root, dirs, filenames in os.walk(self.project_dir, onerror=incomplete):
             dirs[:] = [
                 d for d in dirs
-                if d.lower() not in _DELTA_EXCLUDE_DIRS and not _is_staging_dir_name(d) and not d.startswith(".fm-")
+                if d.lower() not in _DELTA_EXCLUDE_DIRS | {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+                and not _is_staging_dir_name(d) and not d.startswith(".fm-")
             ]
             for name in filenames:
                 if name.endswith(_DELTA_TMP_SUFFIXES) or ".koch-conflict-" in name:
@@ -2369,9 +2846,8 @@ class KochRunner:
                 rel = source.relative_to(self.project_dir).as_posix()
                 if _is_runtime_state_path(rel, creds_dirs):
                     continue
-                try:
-                    stat = source.stat()
-                except OSError:
+                stat = source.stat()
+                if _sqlite_header(source):
                     continue
                 result[rel] = (int(stat.st_size), int(stat.st_mtime_ns))
         return result
@@ -2581,11 +3057,12 @@ class KochRunner:
         """Satu thread watcher per runner (bukan per file)."""
         last_error_emit = 0.0
         while not self._shutdown.is_set():
-            if self._shutdown.wait(20):
+            if self._shutdown.wait(10):
                 break
             if self._project_baseline is None or self._command_busy():
                 continue
             try:
+                self._save_runtime()
                 self._sync_project_delta()
             except Exception as exc:  # watcher tidak boleh mematikan runner
                 now = time.monotonic()
@@ -2810,17 +3287,17 @@ class KochRunner:
             return False
         try:
             data = json.loads(state_file.read_text(encoding="utf-8"))
-            if data.get("hash") != deps_manifest_hash(base, runtime):
+            if not isinstance(data, dict) or data.get("hash") != deps_manifest_hash(base, runtime):
                 return False
             if runtime == "node":
-                # node_modules hasil Node lain (major berbeda) tidak boleh
-                # dipakai ulang: ABI native bisa tidak cocok. State lama
-                # tanpa versi Node dianggap tidak cocok (instalasi ulang
-                # sekali) demi kebenaran.
-                recorded = data.get("node_version")
-                current = self._node_version_of(self._select_node_executable(base))
-                if not recorded or recorded != current:
+                if data.get('degraded'):
                     return False
+                identity = self._deps_cache_params('node', base)
+                if not identity['runtime_version'] or data.get('identity') != identity:
+                    return False
+                for name, source in _npm_links(base).items():
+                    if not (base / name).samefile(source):
+                        return False
             elif runtime == "python":
                 # venv dari versi Python lain tidak boleh dipakai ulang
                 # secara diam-diam (wheel/ABI native bisa tidak cocok).
@@ -2844,6 +3321,7 @@ class KochRunner:
             if runtime == "node":
                 payload["node_version"] = self._node_version_of(self._select_node_executable(base))
                 payload["platform"] = sys.platform
+                payload['identity'] = self._deps_cache_params('node', base)
             elif runtime == "python":
                 venv_py = self._venv_python(base)
                 payload["python_version"] = self._python_version_of(venv_py) if venv_py.is_file() else None
@@ -2912,8 +3390,6 @@ class KochRunner:
         base: Path,
         node_exe: str | None,
         degraded: set[str] | None = None,
-        *,
-        tolerate_load_errors: bool = False,
     ) -> tuple[str | None, list[str]]:
         """Validasi dependency Node benar-benar dapat dipakai setelah instalasi.
 
@@ -2934,9 +3410,8 @@ class KochRunner:
             manifest = json.loads((base / "package.json").read_text(encoding="utf-8", errors="ignore"))
         except (ValueError, OSError) as exc:
             return f"package.json tidak dapat dibaca untuk validasi: {exc}", []
-        deps: list[str] = []
-        for field in ("dependencies", "devDependencies"):
-            deps += [str(k) for k in (manifest.get(field) or {}).keys()]
+        required = {**(manifest.get('devDependencies') or {}), **(manifest.get('dependencies') or {})}
+        deps = [k for k in required if k not in (manifest.get('optionalDependencies') or {})]
         # optionalDependencies dipisahkan: tidak terpasangnya paket
         # opsional (mis. binary platform lain) adalah peringatan, bukan
         # kegagalan — dan tidak boleh membuat validasi selalu gagal
@@ -2962,12 +3437,28 @@ class KochRunner:
             "for(const d of (spec.required||[])){all.push({dep:d,optional:false});}\n"
             "for(const d of (spec.optional||[])){all.push({dep:d,optional:true});}\n"
             "(async()=>{\n"
-            " for(const item of all){const dep=item.dep; const dir=path.join(base,'node_modules',...dep.split('/'));\n"
+            " const data=JSON.parse(fs.readFileSync(path.join(base,'package.json'),'utf8'));\n"
+            " const specs={...data.devDependencies,...data.dependencies,...data.optionalDependencies};\n"
+            " const lock=['npm-shrinkwrap.json','package-lock.json'].map(n=>path.join(base,n)).find(p=>fs.existsSync(p));\n"
+            " const packages=lock && spec.npm ? JSON.parse(fs.readFileSync(lock,'utf8')).packages||{} : {};\n"
+            " const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));\n"
+            " for(const [rel,pkg] of Object.entries(packages)){\n"
+            "  if(!rel.startsWith('node_modules/') || pkg.link || pkg.optional || pkg.peer || pkg.devOptional) continue;\n"
+            "  const dir=path.resolve(base,rel); if(!dir.startsWith(base+path.sep))throw Error('Path lockfile tidak valid');\n"
+            "  try{ const actual=read(path.join(dir,'package.json'));\n"
+            "   if((pkg.version && pkg.version!==actual.version)||(pkg.name && pkg.name!==actual.name))missing.push(rel+' (metadata berbeda)');\n"
+            "  }catch{missing.push(rel);}\n"
+            " }\n"
+            " for(const item of all){const dep=item.dep;\n"
             "  const miss=()=>{(item.optional?softMissing:missing).push(dep);};\n"
-            "  if(!fs.existsSync(path.join(dir,'package.json'))){miss();continue;}\n"
-            "  let entry=null; let restricted=false;\n"
-            "  try{entry=req.resolve(dep);}catch(e){if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){restricted=true;}else{miss();continue;}}\n"
-            "  if(restricted){continue;}\n"
+            "  const meta=(req.resolve.paths(dep)||[]).filter(p=>p.startsWith(base+path.sep)).map(p=>path.join(p,dep,'package.json')).find(p=>fs.existsSync(p));\n"
+            "  if(!meta){miss();continue;}\n"
+            "  const alias=/^npm:((?:@[^/]+\\/)?[^@]+)(?:@|$)/.exec(specs[dep]);\n"
+            "  if(alias && read(meta).name!==alias[1]){miss();continue;}\n"
+            "  let entry=null;\n"
+            "  try{entry=req.resolve(dep);}catch(e){\n"
+            "   if(e.code==='ERR_PACKAGE_PATH_NOT_EXPORTED'){try{await import(dep);continue;}catch(err){(item.optional?softLoadErrors:loadErrors).push(dep+': '+err.code);continue;}}\n"
+            "   miss();continue;}\n"
             "  const failLoad=(msg)=>{(item.optional?softLoadErrors:loadErrors).push(msg);};\n"
             "  try{req(dep);}catch(e){\n"
             "   if(e.code==='ERR_REQUIRE_ESM'||e.code==='ERR_REQUIRE_ASYNC_MODULE'){\n"
@@ -2978,16 +3469,14 @@ class KochRunner:
             " console.log('VALIDATION_JSON '+JSON.stringify({missing,loadErrors,softMissing,softLoadErrors}));\n"
             "})().catch(e=>{console.log('VALIDATION_JSON '+JSON.stringify({missing:[],loadErrors:['validator: '+String((e&&e.message)||e).split('\\n')[0]],softMissing:[],softLoadErrors:[]}));});\n"
         )
-        script_path = Path(self.config.get("config_dir") or ".") / "validate-deps.js"
+        base = base.resolve()
         try:
-            script_path.parent.mkdir(parents=True, exist_ok=True)
-            script_path.write_text(script, encoding="utf-8")
             out = subprocess.run(
                 [
                     node_exe,
-                    str(script_path),
+                    '--input-type=commonjs', '-e', script, 'validate-deps',
                     str(base),
-                    json.dumps({"required": deps, "optional": optional_deps}),
+                    json.dumps({'required':deps, 'optional':optional_deps, 'npm':detect_package_manager(base)[0]=='npm'}),
                 ],
                 cwd=str(base), capture_output=True, text=True, timeout=300,
             )
@@ -2997,7 +3486,7 @@ class KochRunner:
         for line in (out.stdout or "").splitlines():
             if line.startswith("VALIDATION_JSON "):
                 result_line = line[len("VALIDATION_JSON "):]
-        if result_line is None:
+        if result_line is None or out.returncode != 0:
             snippet = ((out.stderr or "") + (out.stdout or "")).strip().splitlines()
             return "Validasi dependency tidak menghasilkan laporan: " + (snippet[-1][:300] if snippet else f"exit {out.returncode}"), []
         try:
@@ -3014,17 +3503,6 @@ class KochRunner:
         warnings += list(report.get("softLoadErrors") or [])
         if missing:
             return "Dependency tidak ditemukan di node_modules setelah instalasi: " + ", ".join(missing[:12]), warnings
-        if hard_load_errors and tolerate_load_errors:
-            # Mode restore: paket ADA di node_modules tetapi gagal dimuat
-            # (native terdegradasi saat instalasi awal — instalasi itu tetap
-            # dinyatakan sukses dan bot berjalan). Menolak restore untuk
-            # ini membuat setiap RDP baru selalu menginstal ulang.
-            warnings += [
-                f"restore: paket ada tetapi tidak dapat dimuat (didegradasi saat instalasi): {e}"
-                for e in hard_load_errors
-            ]
-            self.emit(f"Validasi restore lolos dengan {len(hard_load_errors)} paket terdegradasi (peringatan).")
-            return None, warnings
         if hard_load_errors:
             message = "Dependency gagal dimuat setelah instalasi: " + "; ".join(hard_load_errors[:6])
             native_hints = self._native_load_hints(base, node_exe, hard_load_errors)
@@ -3344,12 +3822,30 @@ class KochRunner:
         if runtime == "node":
             node_exe = self._select_node_executable(base)
             full_version = self._node_version_of(node_exe) or ""
-            parsed = parse_node_version(full_version)
-            # Kunci memakai major saja: perbedaan patch Node (22.11 vs 22.12)
-            # tidak mengubah ABI/native module — versi penuh di kunci membuat
-            # cache selalu miss antar image runner.
-            version = str(parsed[0]) if parsed else ""
+            import hashlib
             abi = self._node_abi_of(node_exe)
+            version = full_version.lstrip('v')
+            pm, lock = detect_package_manager(base)
+            try:
+                executable = self._pm_for_node(node_exe, pm)
+                if not (node_exe and executable and abi):
+                    raise ValueError('Toolchain tidak lengkap')
+                env = self._child_env()
+                env['PATH'] = str(Path(node_exe).parent) + os.pathsep + env.get('PATH','')
+                pm_version = subprocess.run([executable, '--version'], cwd=base, env=env, timeout=15,
+                                            capture_output=True, text=True, check=True).stdout.strip()
+                if not re.fullmatch(r'\d+\.\d+\.\d+[\w.+-]*', pm_version):
+                    raise ValueError('Versi package manager tidak terbaca')
+                digest = hashlib.sha256(json.dumps(['node-links-v1', manifest, pm, pm_version,
+                    env.get('NODE_ENV'),env.get('NPM_CONFIG_OMIT'),env.get('NPM_CONFIG_INSTALL_LINKS')]).encode())
+                for name, target in sorted(_npm_links(base).items()):
+                    digest.update(name.encode())
+                    digest.update((target/'package.json').read_bytes())
+                manifest = digest.hexdigest()
+                if pm == 'npm' and lock and lockfile_in_sync(base) is False:
+                    version = ''
+            except (OSError, ValueError, subprocess.SubprocessError):
+                version = ''  # no cache hit without a verified toolchain
         else:
             venv_py = self._venv_python(base)
             exe = venv_py if venv_py.is_file() else self._select_python_executable(base)
@@ -3502,13 +3998,14 @@ class KochRunner:
                     target.rename(old)
                 try:
                     shutil.move(str(extracted), str(target))
-                    if not self._deps_state_file(runtime, base).is_file():
-                        raise RuntimeError("Cache dependency tidak memuat state instalasi.")
                     node_exe = self._select_node_executable(base)
-                    # Restore menoleransi paket yang ada tetapi gagal dimuat
-                    # (degradasi native yang sama yang ditoleransi instalasi
-                    # awal) — hanya paket HILANG yang menggagalkan restore.
-                    error, _warnings = self._validate_node_deps(base, node_exe, set(), tolerate_load_errors=True)
+                    state = json.loads(self._deps_state_file(runtime,base).read_text(encoding='utf-8'))
+                    identity = self._deps_cache_params(runtime,base)
+                    if (not identity['runtime_version'] or state.get('identity') != identity
+                            or state.get('hash') != deps_manifest_hash(base,runtime)):
+                        raise RuntimeError('Fingerprint cache berbeda dari project atau toolchain aktif.')
+                    _restore_npm_links(base, node_exe)
+                    error, _warnings = self._validate_node_deps(base, node_exe)
                     if error:
                         raise RuntimeError(error)
                 except Exception:
@@ -3520,6 +4017,8 @@ class KochRunner:
             self.emit(f"Dependency {runtime} dipulihkan dari cache cloud ({count} file) tanpa instalasi ulang.")
             return True
         except Exception as exc:
+            if runtime == 'node' and not isinstance(exc, PanelHttpError):
+                self._invalid_node_cache_key = hit.get('key')
             self.emit(f"Restore cache dependency {runtime} gagal: {type(exc).__name__}: {exc}", "stderr")
             return False
         finally:
@@ -3528,9 +4027,47 @@ class KochRunner:
             except OSError:
                 pass
             shutil.rmtree(temp_root, ignore_errors=True)
-            shutil.rmtree(old, ignore_errors=True)
+            # If rollback itself failed, old is the only recoverable copy.
 
-    def _upload_deps_chunked(self, temp_zip: Path, params: dict) -> dict:
+    def _watch_deps_upload(self, upload_id, state_path, archive_sha, chunk_count):
+        # Pemantauan tidak menahan lock instalasi ataupun startup bot.
+        if not self._deps_watchers.acquire(blocking=False):
+            self.emit("Cache diterima panel; pemantauan finalisasi lain sedang aktif.")
+            return
+        try:
+            self._poll_deps_upload(upload_id, state_path, archive_sha, chunk_count)
+        except Exception as exc:
+            self.emit(f"Status finalisasi cache belum terkonfirmasi ({type(exc).__name__}).", "stderr")
+        finally:
+            self._deps_watchers.release()
+
+    def _poll_deps_upload(self, upload_id, state_path, archive_sha, chunk_count):
+        for attempt in range(90):
+            if self._shutdown.wait(min(20, 3 + attempt * 2)):
+                return
+            try:
+                status = self.panel.call("GET", f"/api/agent3/deps/upload/status?upload_id={upload_id}", timeout=15)
+            except PanelHttpError as exc:
+                if exc.status in (401, 403, 404):
+                    break
+                continue
+            if status.get("state") == "complete" and status.get("cache_key"):
+                if status.get("sha256") and status["sha256"] != archive_sha:
+                    self.emit("Checksum cache dependency berbeda setelah finalisasi.", "stderr")
+                    return
+                self.emit(f"Cache dependency terverifikasi dan metadata tersimpan: chunk {chunk_count}/{chunk_count} (100%).")
+                try:
+                    if json.loads(state_path.read_text(encoding="utf-8")).get("upload_id") == upload_id:
+                        state_path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+                return
+            if status.get("state") == "failed":
+                self.emit("Finalisasi cache dependency gagal; status upload disimpan untuk resume.", "stderr")
+                return
+        self.emit("Finalisasi cache dependency belum terkonfirmasi oleh panel.", "stderr")
+
+    def _upload_deps_chunked(self, temp_zip: Path, params: dict, archive_sha: str | None = None) -> dict:
         """Upload arsip besar secara bertahap/resumable ke panel.
 
         Arsip dipecah menjadi chunk 8 MB; setiap chunk diverifikasi
@@ -3543,11 +4080,12 @@ class KochRunner:
         import hashlib as _hashlib
 
         total_size = temp_zip.stat().st_size
-        digest = _hashlib.sha256()
-        with temp_zip.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-        archive_sha = digest.hexdigest()
+        if archive_sha is None:
+            digest = _hashlib.sha256()
+            with temp_zip.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+            archive_sha = digest.hexdigest()
         chunk_size = DEPS_UPLOAD_CHUNK_SIZE_BYTES
         chunk_count = -(-total_size // chunk_size)
         state_path = Path(self.config.get("config_dir") or ".") / f"deps-upload-{archive_sha[:16]}.json"
@@ -3556,11 +4094,15 @@ class KochRunner:
         if state_path.is_file():
             try:
                 saved_state = json.loads(state_path.read_text(encoding="utf-8"))
-                if saved_state.get("sha256") == archive_sha and saved_state.get("upload_id"):
+                if (saved_state.get("sha256") == archive_sha and saved_state.get("upload_id")
+                        and saved_state.get("params", params) == params):
                     upload_id = str(saved_state["upload_id"])
                     status = self.panel.call(
                         "GET", f"/api/agent3/deps/upload/status?upload_id={upload_id}", timeout=30
                     )
+                    if status.get("state") == "complete" or status.get("chunk_count", chunk_count) != chunk_count:
+                        # Lookup sudah miss: sesi lama yang selesai bukan bukti bahwa objek masih ada.
+                        raise ValueError("Sesi upload lama tidak dapat dipakai kembali")
                     received = {int(i) for i in (status.get("received_chunks") or [])}
                     self.emit(
                         f"Upload cache dependency dilanjutkan: {len(received)}/{chunk_count} chunk sudah di panel."
@@ -3582,7 +4124,7 @@ class KochRunner:
                 raise RuntimeError(f"Panel menolak memulai upload cache: {init.get('error') or 'respons tidak valid'}")
             upload_id = str(init["upload_id"])
             state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps({"upload_id": upload_id, "sha256": archive_sha}), encoding="utf-8")
+            state_path.write_text(json.dumps({"upload_id": upload_id, "sha256": archive_sha, "params": params}), encoding="utf-8")
         with temp_zip.open("rb") as handle:
             for index in range(chunk_count):
                 if index in received:
@@ -3595,10 +4137,13 @@ class KochRunner:
                 while True:
                     attempts += 1
                     try:
-                        self.panel.upload_bytes("/api/agent3/deps/upload/chunk", data, headers=headers, timeout=300)
-                        if (index + 1) % 4 == 0 or index + 1 == chunk_count:
-                            pct = round((index + 1) * 100 / chunk_count)
-                            self.emit(f"Mengunggah cache dependency: chunk {index + 1}/{chunk_count} ({pct}%)...")
+                        ack = self.panel.upload_bytes("/api/agent3/deps/upload/chunk", data, headers=headers, timeout=300)
+                        if not ack.get("ok"):
+                            raise RuntimeError("Panel tidak mengonfirmasi chunk dependency.")
+                        received.add(index)
+                        if len(received) % 4 == 0 or len(received) == chunk_count:
+                            self.emit(f"Mengunggah cache dependency: {len(received)}/{chunk_count} chunk diterima panel.")
+                        del data
                         break
                     except PanelHttpError as exc:
                         transient = exc.status == 0 or exc.status == 429 or exc.status >= 500
@@ -3617,9 +4162,17 @@ class KochRunner:
         # cepat. Timeout tetap longgar untuk arsip terbesar (perakitan
         # lokal), tetapi tidak lagi menunggu unggahan cloud bermenit-menit
         # di dalam satu request yang tampak menggantung di 100%.
+        self.emit("Memverifikasi ukuran dan checksum arsip dependency di panel...")
         result = self.panel.call(
             "POST", "/api/agent3/deps/upload/complete", {"upload_id": upload_id}, timeout=300
         )
+        if not result.get("ok"):
+            return result
+        if result.get("queued"):
+            threading.Thread(target=self._watch_deps_upload, args=(upload_id, state_path, archive_sha, chunk_count),
+                             name="deps-upload-status", daemon=True).start()
+            return result
+        self.emit(f"Cache dependency selesai: chunk {chunk_count}/{chunk_count} (100%).")
         try:
             state_path.unlink(missing_ok=True)
         except OSError:
@@ -3633,7 +4186,10 @@ class KochRunner:
         target = base / ("node_modules" if runtime == "node" else ".venv")
         if not target.is_dir() or not self._deps_state_file(runtime, base).is_file():
             return
-        if self._deps_cache_lookup(runtime, base):
+        if runtime == 'node' and not self._deps_state_matches(runtime,base):
+            return
+        hit = self._deps_cache_lookup(runtime, base)
+        if hit and not (runtime == 'node' and hit.get('key') and hit['key'] == getattr(self,'_invalid_node_cache_key',None)):
             return  # sudah ada cache identik
         import zipfile
         from urllib.parse import urlencode
@@ -3646,59 +4202,91 @@ class KochRunner:
         # sama sekali (hemat waktu/disk RDP) — package.json/lockfile tetap
         # tersimpan sebagai source dan dipakai untuk instalasi efisien.
         total_bytes = 0
-        for dirpath, dirnames, filenames in os.walk(target):
-            if runtime == "python":
-                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-            for name in filenames:
-                try:
-                    total_bytes += (Path(dirpath) / name).stat().st_size
-                except OSError:
-                    continue
+        # Gunakan hasil scan yang sama untuk batas ukuran dan isi ZIP.
+        # DirEntry memakai metadata enumerasi Windows tanpa stat tambahan.
+        self.emit(f"Memindai dependency {runtime} dan menghitung ukuran...")
+        files = []
+        pending = [(target, target.name)]
+        try:
+            while pending and total_bytes <= limit:
+                directory, prefix = pending.pop()
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            continue
+                        rel = f"{prefix}/{entry.name}"
+                        if entry.is_dir(follow_symlinks=False):
+                            if runtime == "python" and entry.name == "__pycache__":
+                                continue
+                            if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                                continue
+                            pending.append((entry.path, rel))
+                        elif entry.is_file(follow_symlinks=False):
+                            if runtime == "python" and entry.name.endswith(".pyc") and os.path.isfile(entry.path[:-1]):
+                                continue  # pertahankan paket bytecode-only
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                            if total_bytes > limit:
+                                break
+                            files.append((entry.path, rel))
+                            if len(files) > 200000:
+                                self.emit("Jumlah file cache dependency melebihi batas panel.", "stderr")
+                                return
+        except OSError as exc:
+            self.emit(f"Cache dependency {runtime} gagal dipindai: {exc}", "stderr")
+            return
         if total_bytes > limit:
             self.emit(
-                f"Backup cache dependency {runtime} dilewati: ukuran folder {total_bytes / 1048576:.0f} MB "
+                f"Backup cache dependency {runtime} dilewati: ukuran folder "
                 f"melebihi batas {self._deps_cache_max_mb} MB. Source, lockfile, dan data penting tetap "
                 "tersimpan; dependency akan dipasang dari lockfile bila diperlukan.",
                 "stderr",
             )
             return
         self.emit(
-            f"Mengunggah cache dependency {runtime} ke cloud ({total_bytes / 1048576:.1f} MB)..."
+            f"Menyiapkan arsip cache dependency {runtime} ({len(files)} file, {total_bytes / 1048576:.1f} MiB)..."
         )
         try:
-            with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-                archived_files = 0
-                for path in target.rglob("*"):
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    rel = path.relative_to(base).as_posix()
-                    if "/__pycache__/" in f"/{rel}/" and runtime == "python":
-                        continue
-                    archive.write(path, rel)
-                    archived_files += 1
-                    if archived_files % 1000 == 0:
-                        self.emit(
-                            f"Menyiapkan arsip cache dependency... ({archived_files} file, "
-                            f"{temp_zip.stat().st_size / 1048576:.0f} MB)"
-                        )
-                    if temp_zip.stat().st_size > limit:
-                        raise RuntimeError(f"Cache dependency melebihi batas {self._deps_cache_max_mb} MB.")
             params = self._deps_cache_params(runtime, base)
             if not params.get("runtime_version"):
                 return
-            if temp_zip.stat().st_size > DEPS_UPLOAD_CHUNK_THRESHOLD_BYTES:
-                result = self._upload_deps_chunked(temp_zip, params)
+            level = 1 if runtime == "python" else 6
+            compressed = (".zip", ".gz", ".xz", ".bz2", ".whl", ".png", ".jpg", ".jpeg", ".webp", ".woff2", ".zst")
+            last_report = time.monotonic()
+            with temp_zip.open("xb", buffering=256 * 1024) as output, zipfile.ZipFile(
+                stream := _DependencyZipStream(output, limit), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level
+            ) as archive:
+                for archived_files, (path, rel) in enumerate(files, 1):
+                    if os.path.islink(path):
+                        raise RuntimeError("Dependency berubah saat menyiapkan arsip.")
+                    stored = runtime == "python" and rel.lower().endswith(compressed)
+                    archive.write(path, rel, compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+                    if archived_files % 250 == 0 and time.monotonic() - last_report >= 2:
+                        last_report = time.monotonic()
+                        self.emit(
+                            f"Menyiapkan arsip cache dependency... ({archived_files}/{len(files)} file, "
+                            f"{stream.size / 1048576:.1f} MiB)"
+                        )
+            del files, archive
+            archive_size = temp_zip.stat().st_size
+            if archive_size != stream.size:
+                raise RuntimeError("Ukuran ZIP tidak sesuai.")
+            sha = stream.digest.hexdigest()
+            self.emit(f"Mengunggah cache dependency {runtime} ke panel ({archive_size / 1048576:.1f} MiB)...")
+            if archive_size > DEPS_UPLOAD_CHUNK_THRESHOLD_BYTES:
+                result = self._upload_deps_chunked(temp_zip, params, sha)
             else:
                 result = self.panel.upload_file(
-                    f"/api/agent3/deps/upload?{urlencode(params)}",
+                    f"/api/agent3/deps/upload?{urlencode({**params, 'sha256': sha})}",
                     temp_zip,
                     timeout=900,
                 )
+            if result.get("ok") and (result.get("sha256", sha) != sha or result.get("size_bytes", archive_size) != archive_size):
+                raise RuntimeError("Checksum atau ukuran arsip berbeda setelah upload.")
             if result.get("ok") and result.get("queued"):
                 self.emit(f"Cache dependency {runtime} diterima panel; finalisasi ke cloud berjalan di latar belakang.")
-            elif result.get("ok"):
-                self.emit(f"Cache dependency {runtime} disimpan ke cloud untuk sesi berikutnya.")
-            else:
+            elif result.get("ok") and archive_size <= DEPS_UPLOAD_CHUNK_THRESHOLD_BYTES:
+                self.emit(f"Cache dependency {runtime} terverifikasi, metadata tersimpan (100%).")
+            elif not result.get("ok"):
                 self.emit(f"Cache dependency tidak tersimpan: {result.get('error') or 'ditolak panel'}", "stderr")
         except PanelHttpError as exc:
             if exc.status in (400, 401, 403):
@@ -3727,8 +4315,19 @@ class KochRunner:
         if not self._install_lock.acquire(blocking=False):
             raise RuntimeError("Instalasi dependency sudah berjalan untuk project ini; tunggu selesai lalu coba lagi.")
         self._deps_fresh_installed = False
+        self._npm_rollback = None
         try:
-            self._ensure_deps_inner(runtime, base_dir)
+            try:
+                self._ensure_deps_inner(runtime, base_dir)
+            except BaseException:
+                if self._npm_rollback:
+                    target, old = self._npm_rollback
+                    if target.exists():
+                        target.rename(old.with_name('.node_modules.failed-' + uuid.uuid4().hex))
+                    old.rename(target)
+                raise
+            if self._npm_rollback:
+                shutil.rmtree(self._npm_rollback[1], ignore_errors=True)
             if getattr(self, "_deps_fresh_installed", False):
                 self.emit("Persiapan dependency selesai.")
             self.emit("Dependency siap digunakan.")
@@ -3746,9 +4345,12 @@ class KochRunner:
                 return
             pm, lockfile = detect_package_manager(base)
             self.emit(f"package.json ditemukan. Package manager: {pm} ({lockfile or 'tanpa lockfile'}).")
-            if (base / "node_modules").is_dir() and self._deps_state_matches("node", base):
-                self.emit("Dependency sudah tersedia. Melewati instalasi module.")
-                return
+            if (base / 'node_modules').is_dir() and self._deps_state_matches('node', base):
+                error, _ = self._validate_node_deps(base, self._select_node_executable(base))
+                if not error:
+                    self.emit('Dependency sudah tersedia. Melewati instalasi module.')
+                    return
+                self.emit(f'Instalasi lokal tidak valid: {error}', 'stderr')
             if self._restore_deps_cache("node", base):
                 return
             self.emit("Dependency belum lengkap atau berubah. Memeriksa instalasi...")
@@ -3775,6 +4377,7 @@ class KochRunner:
                 # agar tidak membuang waktu jaringan yang tidak relevan
                 # dengan keberhasilan instalasi.
                 npm_flags = [
+                    '--include=dev',
                     "--prefer-offline",
                     "--no-audit",
                     "--no-fund",
@@ -3850,6 +4453,12 @@ class KochRunner:
             install_started = time.monotonic()
             self.emit(f"Menginstal dependency menggunakan {label} (fase 1/2: unduh paket)...")
             cmd = base_cmd + ["--ignore-scripts"] + (npm_flags if pm == "npm" else [])
+            # npm ci replaces node_modules. Preserve it until the new install passes validation.
+            modules = base / 'node_modules'
+            if pm == 'npm' and lockfile and modules.is_dir() and not modules.is_symlink():
+                old = base / ('.node_modules.old-' + uuid.uuid4().hex)
+                modules.rename(old)
+                self._npm_rollback = (modules, old)
             try:
                 code = self._run_install_with_progress(
                     cmd, base, "node", defer_final_success=True, env=child_env
@@ -4350,7 +4959,7 @@ class KochRunner:
                 reader.start()
                 self._bot_reader_threads.append(reader)
             threading.Thread(target=self._watcher, args=(proc,), daemon=True).start()
-            self.emit(f"Bot berhasil berjalan (pid {proc.pid}).")
+            self.emit(f"Memeriksa proses bot (pid {proc.pid})…")
 
     def write_stdin(self, text: str) -> bool:
         """Tulis teks pengguna langsung ke stdin proses bot yang berjalan.
@@ -4402,6 +5011,10 @@ class KochRunner:
         self.emit(f"Bot process exited with code {code}{signal_note}.")
 
     def stop_bot(self) -> None:
+        self._stop_process()
+        self._save_runtime(force=True)
+
+    def _stop_process(self) -> None:
         # Stop eksplisit (perintah user / stop-check) adalah keputusan akhir
         # untuk sesi ini: auto-start TIDAK boleh menyalakan bot kembali
         # setelahnya. Tanpa ini, loop utama meluncurkan auto-start lagi
@@ -4426,8 +5039,8 @@ class KochRunner:
                 pass
         try:
             proc.wait(timeout=10)
-        except Exception:
-            pass
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError('Proses bot masih menulis data; Stop dibatalkan.') from exc
         with self._bot_lock:
             if self._bot_proc is proc:
                 self._bot_proc = None
@@ -4463,17 +5076,22 @@ class KochRunner:
                 if d.lower() not in _REGENERABLE_DIRS and not _is_staging_dir_name(d)
             ]
             for name in filenames:
-                if name.lower().endswith(_RUNTIME_STATE_SUFFIXES):
-                    db_files.append(Path(dirpath) / name)
+                candidate = Path(dirpath) / name
+                if candidate.is_symlink() or name.lower().endswith(('-wal', '-shm', '-journal')):
+                    continue
+                if name.lower().endswith(_RUNTIME_STATE_SUFFIXES + ('.db3',)) or _sqlite_header(candidate):
+                    db_files.append(candidate)
         if not db_files:
             return
         script = (
-            "import json,sqlite3,sys\n"
+            "import json,sqlite3,sys,pathlib\n"
             "out=[]\n"
-            "for raw in sys.argv[1:]:\n"
+            "for raw in json.load(sys.stdin):\n"
             " p=raw.replace(chr(92),'/')\n"
             " try:\n"
-            "  c=sqlite3.connect('file:'+p+'?mode=ro',uri=True)\n"
+            "  if not pathlib.Path(p).stat().st_size: raise ValueError('empty')\n"
+            "  c=sqlite3.connect(pathlib.Path(p).resolve().as_uri()+'?mode=ro',uri=True)\n"
+            "  c.execute('PRAGMA trusted_schema=OFF')\n"
             "  integrity=c.execute('PRAGMA integrity_check').fetchone()\n"
             "  tables=c.execute(\"SELECT COUNT(*) FROM sqlite_master WHERE type='table'\").fetchone()[0]\n"
             "  c.close()\n"
@@ -4484,7 +5102,7 @@ class KochRunner:
         )
         try:
             proc = subprocess.run(
-                [sys.executable, "-c", script, *[str(p) for p in db_files]],
+                [sys.executable, "-I", "-c", script], input=json.dumps([str(p) for p in db_files]),
                 capture_output=True, text=True, timeout=120,
             )
         except Exception as exc:
@@ -4704,6 +5322,7 @@ class KochRunner:
         # instalasi ke venv sebenarnya berhasil.
         runtime, cmd, base = self.build_start_command(runtime_cfg, entry_cfg)
         self._prestart_pending = False
+        self._save_runtime(force=True)
         self.emit("Menyiapkan proses bot...")
         self.emit("Bot akan segera dijalankan...")
         self.emit("Menjalankan bot...")
@@ -5027,15 +5646,17 @@ class KochRunner:
                 continue
             self.emit(f"Perintah diterima: stop (via stop-check saat sibuk, id={command.get('id')})")
             self._stop_requested.set()
+            error = None
             try:
                 self.stop_bot()
             except Exception as exc:
+                error = str(exc)[:400]
                 self.emit(f"stop_bot gagal: {type(exc).__name__}: {exc}", "stderr")
             try:
                 self.panel.call401_as_none(
                     "POST",
                     "/api/agent3/result",
-                    {"command_id": command.get("id"), "ok": True, "error": None, "status": self._status_block()},
+                    {"command_id": command.get("id"), "ok": error is None, "error": error, "status": self._status_block()},
                 )
             except Exception:
                 pass
